@@ -5,6 +5,7 @@ import { layoutRulesText, manaColor, renderRulesLayoutSvg } from "./rulesLayout"
 import { getFramePreset, getFramePresetById } from "../assets/framePresets";
 import type { CardOverrides } from "./customization";
 import { getLayoutDefinition } from "./layouts";
+import { customArtSvgTransform } from "./customArt";
 
 const escapeXml = (value: string) => value.replace(/[&<>"']/g, char => ({
   "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;"
@@ -39,7 +40,7 @@ export function renderCardSvg(card: Card, faceIndex = 0, overrides: CardOverride
   const toughness = face?.toughness ?? card.toughness;
   const loyalty = face?.loyalty ?? card.loyalty;
   const defense = face?.defense ?? card.defense;
-  const imageUrl = face?.imageUrl ?? card.imageUrl;
+  const imageUrl = overrides.customArt?.dataUrl ?? overrides.imageUrl ?? face?.imageUrl ?? card.imageUrl;
   const frame = (overrides.framePreset ? getFramePresetById(overrides.framePreset) : undefined) ?? getFramePreset(card.colors);
   const layout = getLayoutDefinition(card.layout);
   const color = frame.background;
@@ -96,14 +97,14 @@ export function renderCardSvg(card: Card, faceIndex = 0, overrides: CardOverride
     ? `<text x="65" y="975" font-size="14" fill="#8a2e25">Texte trop long : réduire le texte ou adapter le cadre (${rulesOverflowLines} ligne(s) hors zone)</text>`
     : "";
   return `<svg xmlns="http://www.w3.org/2000/svg" width="750" height="1050" viewBox="0 0 750 1050">
-    <defs><linearGradient id="paper" x2="0" y2="1"><stop stop-color="#f3ead8"/><stop offset="1" stop-color="#cfc2a9"/></linearGradient><filter id="shadow"><feDropShadow dx="0" dy="5" stdDeviation="7" flood-opacity=".45"/></filter></defs>
+    <defs><clipPath id="artClip"><rect x="55" y="125" width="640" height="488"/></clipPath><linearGradient id="paper" x2="0" y2="1"><stop stop-color="#f3ead8"/><stop offset="1" stop-color="#cfc2a9"/></linearGradient><filter id="shadow"><feDropShadow dx="0" dy="5" stdDeviation="7" flood-opacity=".45"/></filter></defs>
     <rect x="12" y="12" width="726" height="1026" rx="34" fill="#25221e" filter="url(#shadow)"/>
     <rect x="28" y="28" width="694" height="994" rx="25" fill="${color}" stroke="#100f0e" stroke-width="5"/>
     <rect x="43" y="42" width="664" height="63" rx="12" fill="${frame.title}" stroke="${frame.border}" stroke-width="3"/>
     <text x="62" y="83" font-family="Georgia,serif" font-size="27" font-weight="bold" fill="#211d19">${escapeXml(name)}</text>
     ${manaPips(manaCost)}
     <rect x="49" y="119" width="652" height="500" rx="8" fill="#51483d" stroke="#28221b" stroke-width="5"/>
-    ${imageUrl ? `<image href="${escapeXml(imageUrl)}" x="55" y="125" width="640" height="488" preserveAspectRatio="xMidYMid slice"/>` : `<rect x="55" y="125" width="640" height="488" fill="#6b6254"/><text x="375" y="375" text-anchor="middle" fill="#e7dfcf" font-size="24">Illustration non disponible</text>`}
+    ${imageUrl ? `<g clip-path="url(#artClip)"><image href="${escapeXml(imageUrl)}" x="55" y="125" width="640" height="488" preserveAspectRatio="xMidYMid slice"${overrides.customArt ? ` transform="${customArtSvgTransform(overrides.customArt, { x: 55, y: 125, width: 640, height: 488 })}"` : ""}/></g>` : `<rect x="55" y="125" width="640" height="488" fill="#6b6254"/><text x="375" y="375" text-anchor="middle" fill="#e7dfcf" font-size="24">Illustration non disponible</text>`}
     <rect x="48" y="632" width="654" height="50" rx="9" fill="${frame.title}" stroke="${frame.border}" stroke-width="3"/>
     <text x="64" y="665" font-family="Georgia,serif" font-size="23" font-weight="bold" fill="#211d19">${escapeXml(typeLine)}</text>
     <rect x="48" y="690" width="654" height="302" rx="10" fill="${frame.rules}" stroke="${frame.border}" stroke-width="3"/>
