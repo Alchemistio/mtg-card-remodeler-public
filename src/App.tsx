@@ -1,18 +1,31 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Search, Download, Layers3, Sparkles, LoaderCircle, Image as ImageIcon,
-  Save, FileImage, FileText, FlipHorizontal, Bookmark
+  Save, FileImage, FileText, FlipHorizontal, Bookmark, FileUp, FileDown, Archive
 } from "lucide-react";
-import { MtgCard } from "mtg-card";
 import type { Card } from "./card/model";
 import type { CardOverrides } from "./card/customization";
 import { applyCardOverrides, createCardProject, type CardProject } from "./card/customization";
 import { searchCards } from "./card/scryfall";
 import { renderCardSvg } from "./card/renderer";
 import { toFeSensProps } from "./card/mtgCardAdapter";
+import { fitFeSensText } from "./card/fitFeSens";
+import { selectRenderEngine } from "./card/renderEngine";
 import { exportCardPdf, exportCardPng, exportCardSvg, exportMtgCardPdf, exportMtgCardPng, exportMtgCardSvg } from "./export/cardExport";
 import { listProjects, listSavedCards, saveCard, saveProject } from "./card/library";
-import DeckBuilder from "./components/DeckBuilder";
+import {
+  createLibraryExport, createProjectExport, describeImportPlan, parseProjectTransfer,
+  planProjectImport, serializeProjectTransfer, type ImportConflictStrategy
+} from "./card/projectTransfer";
+
+// MVP-3, code-splitting : l'atelier deck (import, planches, capture FeSens)
+// et le moteur FeSens (mtg-card, plusieurs Mo d'assets) sont chargés à la
+// demande, hors du chunk initial. L'aperçu affiche le moteur local en
+// attendant FeSens, puis bascule ; les exports individuels refusent de
+// partir sur le mauvais moteur pendant ce chargement.
+const DeckBuilder = lazy(() => import("./components/DeckBuilder"));
+type FeSensProps = NonNullable<ReturnType<typeof toFeSensProps>>;
+import { applyCustomArtToFeSensDom, clampCustomArt, dataUrlByteSize, formatByteSize, importCustomArtFile, type CustomArt } from "./card/customArt";
 
 const DEMO: Card = {
   id: "demo", name: "Ours runegriffe", manaCost: "{1}{G}", cmc: 2,
@@ -24,6 +37,7 @@ const DEMO: Card = {
 export default function App() {
   const [activeView, setActiveView] = useState<"card" | "deck">("card");
   const previewRef = useRef<HTMLDivElement>(null);
+  const artFileRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<Card[]>([]);
   const [savedCards, setSavedCards] = useState<Card[]>([]);
@@ -38,6 +52,11 @@ export default function App() {
   const [fitOverflow, setFitOverflow] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [FeSensCard, setFeSensCard] = useState<React.ComponentType<FeSensProps> | null>(null);
+  const [feSensLoadFailed, setFeSensLoadFailed] = useState(false);
+  const [conflictStrategy, setConflictStrategy] = useState<ImportConflictStrategy>("duplicate");
+  const [transferBusy, setTransferBusy] = useState(false);
+  const transferFileRef = useRef<HTMLInputElement>(null);
   const displayCard = useMemo(() => applyCardOverrides(selected, overrides), [selected, overrides]);
   const svg = useMemo(() => renderCardSvg(displayCard, faceIndex, overrides), [displayCard, faceIndex, overrides]);
   const feSensProps = useMemo(() => toFeSensProps(displayCard, faceIndex, overrides), [displayCard, faceIndex, overrides]);
@@ -46,34 +65,18 @@ export default function App() {
   useLayoutEffect(() => {
     const root = previewRef.current?.querySelector<HTMLElement>(".mtg-card-native");
     if (!root || !feSensProps) { setFitOverflow(false); return; }
+    setFitOverflow(fitFeSensText(root, overrides.fontSize ? overrides.fontSize / 22 : 1));
+    // Même recadrage d'illustration personnalisée que la capture planche.
+    applyCustomArtToFeSensDom(root, overrides.customArt);
+  }, [feSensProps, overrides.fontSize, overrides.customArt, FeSensCard]);
 
-    const requestedScale = overrides.fontSize ? overrides.fontSize / 22 : 1;
-    const textZones = [...root.querySelectorAll<HTMLElement>(
-      '[class*="rulesArea"],[class*="chaptersArea"],[class*="abilitiesArea"],[class*="splitBox"]'
-    )];
-    const singleLineFields = [...root.querySelectorAll<HTMLElement>(
-      '[class*="cardName"],[class*="typeLine"]'
-    )];
-    const fits = () =>
-      textZones.every(zone => zone.clientHeight === 0 || zone.scrollHeight <= zone.clientHeight + 2) &&
-      singleLineFields.every(field => field.clientWidth === 0 || field.scrollWidth <= field.clientWidth + 2);
-
-    let scale = requestedScale;
-    root.style.setProperty("--mtg-fit-scale", String(scale));
-    if (!fits()) {
-      let low = 0.4;
-      let high = requestedScale;
-      for (let i = 0; i < 14; i += 1) {
-        const mid = (low + high) / 2;
-        root.style.setProperty("--mtg-fit-scale", String(mid));
-        if (fits()) high = mid;
-        else low = mid;
-      }
-      scale = high;
-      root.style.setProperty("--mtg-fit-scale", String(scale));
-    }
-    setFitOverflow(!fits());
-  }, [feSensProps, overrides.fontSize]);
+  useEffect(() => {
+    let cancelled = false;
+    import("mtg-card")
+      .then(module => { if (!cancelled) setFeSensCard(() => module.MtgCard as React.ComponentType<FeSensProps>); })
+      .catch(() => { if (!cancelled) setFeSensLoadFailed(true); });
+    return () => { cancelled = true; };
+  }, []);
 
   useEffect(() => {
     listSavedCards().then(setSavedCards).catch(() => setSavedCards([]));
@@ -106,7 +109,16 @@ export default function App() {
     } finally { setBusy(false); }
   }
 
+  function feSensPending(): boolean {
+    if (feSensProps && !FeSensCard && !feSensLoadFailed) {
+      setError("Le moteur FeSens est encore en cours de chargement : réessaie l'export dans un instant pour garder le même rendu que l'aperçu.");
+      return true;
+    }
+    return false;
+  }
+
   async function exportSvg() {
+    if (feSensPending()) return;
     setExportBusy(true); setError(""); setNotice("");
     try {
       const native = feSensProps ? nativeCardElement() : null;
@@ -131,6 +143,7 @@ export default function App() {
   }
 
   async function runExport(kind: "png" | "pdf") {
+    if (feSensPending()) return;
     setExportBusy(true); setError(""); setNotice("");
     try {
       const native = feSensProps ? nativeCardElement() : null;
@@ -146,6 +159,78 @@ export default function App() {
 
   const setOverride = <K extends keyof CardOverrides>(key: K, value: CardOverrides[K]) =>
     setOverrides(current => ({ ...current, [key]: value }));
+
+  function downloadJson(filename: string, text: string) {
+    const url = URL.createObjectURL(new Blob([text], { type: "application/json;charset=utf-8" }));
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = filename;
+    anchor.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function exportCurrentProject() {
+    setError(""); setNotice("");
+    const project = createCardProject(selected, overrides);
+    const safe = (overrides.name ?? selected.name).normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "projet";
+    downloadJson(`projet-${safe}.mtg-remodeller.json`, serializeProjectTransfer(createProjectExport(project)));
+    setNotice("Projet courant exporté en JSON, illustration personnalisée incluse. Conserve ce fichier pour le réimporter après une réinstallation.");
+  }
+
+  async function exportLibrary() {
+    setTransferBusy(true); setError(""); setNotice("");
+    try {
+      const [cards, projects] = await Promise.all([listSavedCards(), listProjects()]);
+      const date = new Date().toISOString().slice(0, 10);
+      downloadJson(`bibliotheque-mtg-card-remodeller-${date}.json`, serializeProjectTransfer(createLibraryExport(cards, projects)));
+      setNotice(`Bibliothèque exportée : ${cards.length} carte(s) et ${projects.length} projet(s), illustrations personnalisées incluses.`);
+    } catch {
+      setError("Impossible d'exporter la bibliothèque : le stockage local est inaccessible.");
+    } finally { setTransferBusy(false); }
+  }
+
+  async function importTransferFile(file?: File) {
+    if (!file) return;
+    setTransferBusy(true); setError(""); setNotice("");
+    let saved = 0;
+    try {
+      // Validation complète avant la moindre écriture : un fichier invalide
+      // ne touche pas la bibliothèque.
+      const transfer = parseProjectTransfer(await file.text());
+      const [cards, projects] = await Promise.all([listSavedCards(), listProjects()]);
+      const plan = planProjectImport(transfer, cards, projects, conflictStrategy);
+      for (const card of plan.cardsToSave) { await saveCard(card); saved += 1; }
+      for (const project of plan.projectsToSave) { await saveProject(project); saved += 1; }
+      setSavedCards(await listSavedCards());
+      setSavedProjects(await listProjects());
+      setNotice(describeImportPlan(transfer, plan));
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "L'import a échoué.";
+      setError(saved > 0 ? `${message} (${saved} élément(s) déjà enregistré(s) avant l'échec.)` : message);
+    } finally { setTransferBusy(false); }
+  }
+
+  async function chooseCustomArt(file?: File) {
+    if (!file) return;
+    setError(""); setNotice("");
+    try {
+      const art = await importCustomArtFile(file);
+      setOverride("customArt", art);
+      setNotice(`Illustration personnalisée « ${art.fileName ?? file.name} » appliquée (${art.width} × ${art.height} px, ${formatByteSize(dataUrlByteSize(art.dataUrl))} stockés dans le projet). Ajuste le recadrage puis Enregistrer pour la conserver.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Impossible de lire cette image.");
+    }
+  }
+  function updateCustomArt(patch: Partial<CustomArt>) {
+    setOverrides(current => current.customArt
+      ? { ...current, customArt: clampCustomArt({ ...current.customArt, ...patch }) }
+      : current);
+  }
+  function removeCustomArt() {
+    setOverrides(current => ({ ...current, customArt: undefined }));
+    setNotice("Illustration d'origine restaurée. Enregistre le projet pour conserver ce retour.");
+  }
 
   return <main className="app-shell">
     <header className="topbar">
@@ -193,6 +278,21 @@ export default function App() {
           </button>)}
           {savedProjects.length === 0 && <div className="empty-results">Tes projets personnalisés apparaîtront ici.</div>}
         </div>
+        <div className="results-heading saved-heading"><span><Archive size={12}/> SAUVEGARDE JSON</span></div>
+        <div className="transfer-panel">
+          <p>Exporte un projet ou toute la bibliothèque en JSON versionné, illustrations personnalisées incluses, pour survivre à une réinstallation.</p>
+          <button className="tool-button" disabled={transferBusy} onClick={exportCurrentProject}><FileDown size={15}/> Exporter le projet courant</button>
+          <button className="tool-button" disabled={transferBusy} onClick={() => void exportLibrary()}><Archive size={15}/> Exporter bibliothèque + projets</button>
+          <label>Si un projet importé existe déjà
+            <select value={conflictStrategy} onChange={event => setConflictStrategy(event.target.value as ImportConflictStrategy)}>
+              <option value="duplicate">Le dupliquer (ne rien écraser)</option>
+              <option value="replace">Le remplacer</option>
+            </select>
+          </label>
+          <button className="tool-button" disabled={transferBusy} onClick={() => transferFileRef.current?.click()}><FileUp size={15}/> Importer une sauvegarde JSON</button>
+          <input ref={transferFileRef} type="file" accept="application/json,.json" hidden onChange={event => { void importTransferFile(event.target.files?.[0]); event.target.value = ""; }}/>
+          <p className="transfer-note">Les cartes de bibliothèque portent l'id Scryfall : à l'import, une carte déjà présente est rafraîchie, jamais dupliquée. Un fichier invalide est rejeté avant toute écriture.</p>
+        </div>
         <div className="sidebar-note"><Sparkles size={16}/><span>Données de carte via Scryfall. Les cadres et rendus personnalisés sont expérimentaux.</span></div>
       </aside>
       <section className="editor">
@@ -204,12 +304,12 @@ export default function App() {
           </div>
         </div>
         <div className="preview-stage">
-          <div className={feSensProps ? "card-preview card-preview-native" : "card-preview"} ref={previewRef}>
-            {feSensProps
-              ? <div className="mtg-card-native" style={{ "--mtg-fit-scale": overrides.fontSize ? overrides.fontSize / 22 : 1 } as React.CSSProperties}><MtgCard {...feSensProps}/></div>
+          <div className={feSensProps && FeSensCard ? "card-preview card-preview-native" : "card-preview"} ref={previewRef}>
+            {feSensProps && FeSensCard
+              ? <div className="mtg-card-native" style={{ "--mtg-fit-scale": overrides.fontSize ? overrides.fontSize / 22 : 1 } as React.CSSProperties}><FeSensCard {...feSensProps}/></div>
               : <div dangerouslySetInnerHTML={{ __html: svg }}/>}
           </div>
-          <div className="preview-caption"><span>{displayCard.faces?.[faceIndex]?.name ?? displayCard.name}</span><span>{fitOverflow ? "Texte à ajuster · " : ""}Format de travail · {feSensProps ? "672 × 936" : "750 × 1050"}</span></div>
+          <div className="preview-caption"><span>{displayCard.faces?.[faceIndex]?.name ?? displayCard.name}</span><span>{fitOverflow ? "Texte à ajuster · " : ""}{feSensProps && FeSensCard ? "Moteur FeSens · 672 × 936" : feSensProps && !feSensLoadFailed ? "Chargement du moteur FeSens… aperçu local temporaire" : feSensProps ? "Moteur FeSens indisponible · aperçu local" : `Moteur local (repli : ${selectRenderEngine(displayCard, overrides, faceIndex).reason ?? "layout non couvert"}) · 750 × 1050`}</span></div>
         </div>
         <section className="card-edit-panel">
           <div className="eyebrow">PERSONNALISATION</div>
@@ -225,6 +325,26 @@ export default function App() {
               </select>
             </label>
             <label>Police (px)<input type="number" min="11" max="30" value={overrides.fontSize ?? 22} onChange={event => setOverride("fontSize", Number(event.target.value))}/></label>
+          </div>
+          <div className="custom-art-panel">
+            <div className="custom-art-head">
+              <strong>Illustration personnalisée</strong>
+              <span>{overrides.customArt ? `${overrides.customArt.fileName ?? "Image locale"} · ${formatByteSize(dataUrlByteSize(overrides.customArt.dataUrl))} dans le projet` : "Remplace l'illustration Scryfall par une image de ton disque."}</span>
+            </div>
+            <div className="custom-art-actions">
+              <button className="tool-button" onClick={() => artFileRef.current?.click()}><ImageIcon size={15}/> {overrides.customArt ? "Choisir une autre image" : "Choisir une image locale"}</button>
+              <input ref={artFileRef} type="file" accept="image/*" hidden onChange={event => { void chooseCustomArt(event.target.files?.[0]); event.target.value = ""; }}/>
+              {overrides.customArt && <>
+                <button className="tool-button" onClick={() => updateCustomArt({ zoom: 1, offsetX: 0, offsetY: 0 })}>Recentrer</button>
+                <button className="tool-button" onClick={removeCustomArt}>Revenir à l'illustration d'origine</button>
+              </>}
+            </div>
+            {overrides.customArt && <div className="custom-art-sliders">
+              <label>Zoom {overrides.customArt.zoom.toFixed(2)}×<input type="range" min="1" max="3" step="0.01" value={overrides.customArt.zoom} onChange={event => updateCustomArt({ zoom: Number(event.target.value) })}/></label>
+              <label>Décalage horizontal {overrides.customArt.offsetX} %<input type="range" min="-50" max="50" step="1" value={overrides.customArt.offsetX} onChange={event => updateCustomArt({ offsetX: Number(event.target.value) })}/></label>
+              <label>Décalage vertical {overrides.customArt.offsetY} %<input type="range" min="-50" max="50" step="1" value={overrides.customArt.offsetY} onChange={event => updateCustomArt({ offsetY: Number(event.target.value) })}/></label>
+              <p className="custom-art-note">Recadrage « cover » appliqué à l'aperçu, aux exports individuels et aux planches (les cartes d'un deck reprennent l'illustration du projet enregistré). Sur les cadres au format d'illustration très différent (Saga), le cadrage reste approximatif. Pense à Enregistrer le projet pour la conserver.</p>
+            </div>}
           </div>
           <button className="reset-button" onClick={() => setOverrides({})}>Réinitialiser les personnalisations</button>
         </section>
@@ -246,7 +366,7 @@ export default function App() {
           <div className="inspector-meta"><span>Langue <b>{displayCard.language.toUpperCase()}</b></span><span>Rareté <b>{displayCard.rarity || "—"}</b></span><span>Extension <b>{displayCard.set.toUpperCase() || "—"}</b></span></div>
         </div>
       </section>
-    </section> : <DeckBuilder />}
+    </section> : <Suspense fallback={<section className="workspace"><p className="notice" role="status">Chargement de l'atelier decklist…</p></section>}><DeckBuilder /></Suspense>}
     <footer>MTG Card Remodeller <span>•</span> Projet indépendant, non affilié à Wizards of the Coast.</footer>
   </main>;
 }

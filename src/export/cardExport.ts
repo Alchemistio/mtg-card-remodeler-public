@@ -21,6 +21,7 @@ async function makeSvgSelfContained(svg: string): Promise<string> {
   const unique = [...new Set(hrefs)];
   let output = svg;
   for (const href of unique) {
+    if (href.startsWith("data:")) continue; // illustration personnalisée déjà autonome
     const response = await fetch(href, { mode: "cors" });
     if (!response.ok) throw new Error(`Impossible de récupérer l'illustration distante (${response.status}).`);
     const dataUrl = await blobToDataUrl(await response.blob());

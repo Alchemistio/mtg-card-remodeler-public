@@ -5,9 +5,10 @@ const DB_NAME = "mtg-card-remodeller";
 const STORE = "cards";
 const PROJECT_STORE = "projects";
 const CACHE_STORE = "scryfallCache";
-const FALLBACK_KEY = "mtg-card-remodeller:cards";
-const PROJECT_FALLBACK_KEY = "mtg-card-remodeller:projects";
-const CACHE_FALLBACK_KEY = "mtg-card-remodeller:scryfall-cache";
+// Q776 : la persistance des cartes et des projets repose uniquement sur
+// SQLite (Tauri) ou IndexedDB (navigateur). Aucun repli localStorage.
+const STORAGE_UNAVAILABLE_MESSAGE =
+  "Stockage local indisponible : ni SQLite (application Tauri) ni IndexedDB (navigateur) ne sont accessibles. Les cartes et les projets ne peuvent pas être lus ni enregistrés.";
 const TAURI_DATABASE = "sqlite:cards.db";
 
 type TauriSqlDatabase = {
@@ -46,15 +47,10 @@ function openDatabase(): Promise<IDBDatabase | null> {
   });
 }
 
-function readFallback<T>(key: string, parse: (value: unknown) => T): T[] {
-  try {
-    const raw = localStorage.getItem(key);
-    return raw ? (JSON.parse(raw) as unknown[]).map(parse) : [];
-  } catch { return []; }
-}
-
-function writeFallback<T>(key: string, values: T[]): void {
-  localStorage.setItem(key, JSON.stringify(values));
+async function requireDatabase(): Promise<IDBDatabase> {
+  const db = await openDatabase();
+  if (!db) throw new Error(STORAGE_UNAVAILABLE_MESSAGE);
+  return db;
 }
 
 export async function listSavedCards(): Promise<Card[]> {
@@ -63,12 +59,11 @@ export async function listSavedCards(): Promise<Card[]> {
     const rows = await sql.select<Array<{ payload: string }>>("SELECT payload FROM cards ORDER BY name COLLATE NOCASE");
     return rows.map(row => CardSchema.parse(JSON.parse(row.payload)));
   }
-  const db = await openDatabase();
-  if (!db) return readFallback(FALLBACK_KEY, item => CardSchema.parse(item));
-  return new Promise(resolve => {
+  const db = await requireDatabase();
+  return new Promise((resolve, reject) => {
     const request = db.transaction(STORE, "readonly").objectStore(STORE).getAll();
     request.onsuccess = () => resolve((request.result as unknown[]).map(item => CardSchema.parse(item)));
-    request.onerror = () => resolve(readFallback(FALLBACK_KEY, item => CardSchema.parse(item)));
+    request.onerror = () => reject(new Error(STORAGE_UNAVAILABLE_MESSAGE));
   });
 }
 
@@ -82,12 +77,7 @@ export async function saveCard(card: Card): Promise<void> {
     );
     return;
   }
-  const db = await openDatabase();
-  if (!db) {
-    const cards = readFallback(FALLBACK_KEY, item => CardSchema.parse(item)).filter(item => item.id !== valid.id);
-    writeFallback(FALLBACK_KEY, [...cards, valid]);
-    return;
-  }
+  const db = await requireDatabase();
   await new Promise<void>((resolve, reject) => {
     const transaction = db.transaction(STORE, "readwrite");
     transaction.objectStore(STORE).put(valid);
@@ -102,12 +92,11 @@ export async function listProjects(): Promise<CardProject[]> {
     const rows = await sql.select<Array<{ payload: string }>>("SELECT payload FROM projects ORDER BY updated_at DESC");
     return rows.map(row => CardProjectSchema.parse(JSON.parse(row.payload)));
   }
-  const db = await openDatabase();
-  if (!db) return readFallback(PROJECT_FALLBACK_KEY, item => CardProjectSchema.parse(item));
-  return new Promise(resolve => {
+  const db = await requireDatabase();
+  return new Promise((resolve, reject) => {
     const request = db.transaction(PROJECT_STORE, "readonly").objectStore(PROJECT_STORE).getAll();
     request.onsuccess = () => resolve((request.result as unknown[]).map(item => CardProjectSchema.parse(item)));
-    request.onerror = () => resolve(readFallback(PROJECT_FALLBACK_KEY, item => CardProjectSchema.parse(item)));
+    request.onerror = () => reject(new Error(STORAGE_UNAVAILABLE_MESSAGE));
   });
 }
 
@@ -121,12 +110,7 @@ export async function saveProject(project: CardProject): Promise<void> {
     );
     return;
   }
-  const db = await openDatabase();
-  if (!db) {
-    const projects = readFallback(PROJECT_FALLBACK_KEY, item => CardProjectSchema.parse(item)).filter(item => item.id !== valid.id);
-    writeFallback(PROJECT_FALLBACK_KEY, [...projects, valid]);
-    return;
-  }
+  const db = await requireDatabase();
   await new Promise<void>((resolve, reject) => {
     const transaction = db.transaction(PROJECT_STORE, "readwrite");
     transaction.objectStore(PROJECT_STORE).put(valid);
@@ -141,11 +125,7 @@ export async function removeSavedCard(id: string): Promise<void> {
     await sql.execute("DELETE FROM cards WHERE id = $1", [id]);
     return;
   }
-  const db = await openDatabase();
-  if (!db) {
-    writeFallback(FALLBACK_KEY, readFallback(FALLBACK_KEY, item => CardSchema.parse(item)).filter(card => card.id !== id));
-    return;
-  }
+  const db = await requireDatabase();
   await new Promise<void>((resolve, reject) => {
     const transaction = db.transaction(STORE, "readwrite");
     transaction.objectStore(STORE).delete(id);
@@ -170,14 +150,8 @@ export async function getCachedSearch(key: string): Promise<Card[] | null> {
   }
 
   const db = await openDatabase();
-  if (!db) {
-    try {
-      const entries = JSON.parse(localStorage.getItem(CACHE_FALLBACK_KEY) ?? "{}") as Record<string, { payload: unknown[]; expiresAt: number }>;
-      const entry = entries[key];
-      if (!entry || entry.expiresAt <= Date.now()) return null;
-      return entry.payload.map(item => CardSchema.parse(item));
-    } catch { return null; }
-  }
+  // Sans stockage, le cache est simplement absent : il ne bloque jamais la recherche.
+  if (!db) return null;
 
   return new Promise(resolve => {
     const request = db.transaction(CACHE_STORE, "readonly").objectStore(CACHE_STORE).get(key);
@@ -204,14 +178,8 @@ export async function saveCachedSearch(key: string, cards: Card[], ttlMs = 12 * 
   }
 
   const db = await openDatabase();
-  if (!db) {
-    try {
-      const entries = JSON.parse(localStorage.getItem(CACHE_FALLBACK_KEY) ?? "{}") as Record<string, unknown>;
-      entries[key] = { key, payload: valid, expiresAt };
-      localStorage.setItem(CACHE_FALLBACK_KEY, JSON.stringify(entries));
-    } catch { /* Cache is an optimization; storage failure must not block card search. */ }
-    return;
-  }
+  // Sans stockage, l'écriture du cache est un no-op : il ne bloque jamais la recherche.
+  if (!db) return;
 
   await new Promise<void>((resolve, reject) => {
     const transaction = db.transaction(CACHE_STORE, "readwrite");

@@ -322,3 +322,274 @@ Le cahier des charges est complet au niveau des décisions et critères d'accept
 Les droits non établis et la licence personnalisée constituent un jalon bloquant pour la publication/distribution. Ils ne bloquent pas le développement privé avec des ressources autorisées ou synthétiques, sans embarquer les assets en attente.
 
 **Seule action encore requise avant de commencer le code :** clôture formelle du cahier des charges par l'utilisateur et autorisation distincte de démarrer le Lot A.
+
+## MVP-0 — Socle propre (11 décembre 2026)
+
+Premier jalon du MVP resserré, réalisé localement après autorisation explicite
+de l'utilisateur d'exécuter le code du dépôt. Aucune CI distante n'a été
+exécutée ni revendiquée pour ces changements ; les vérifications ci-dessous
+sont locales (Node v24.22.1, npm 10.9.4).
+
+- `mtg-card` épinglé à la version exacte `0.1.1` dans `package.json`
+  (remplace la plage `^0.1.1`, conformément à Q784).
+- `package-lock.json` généré et conservé ; ajout de `@types/node` (^20) en
+  dépendance de développement pour les tests lisant le système de fichiers.
+- Workflows `ci.yml` et `build-windows.yml` passés de `npm install` à
+  `npm ci`, avec cache npm (`cache: npm`) dans `setup-node`.
+- Manifeste d'assets réconcilié : les 6 cadres déclarés dans
+  `src/assets/manifest.ts` existent désormais sous `public/assets/frames/`
+  (SVG neutres simples générés par le projet, aucun asset tiers). Un test
+  vérifie que chaque chemin du manifeste correspond à un fichier présent
+  dans `public/`.
+- Repli `localStorage` supprimé de `src/card/library.ts` (Q776) : cartes et
+  projets reposent uniquement sur SQLite (Tauri) ou IndexedDB (navigateur) ;
+  sans stockage, une erreur explicite en français est levée. Le cache
+  Scryfall sans stockage est simplement absent (lecture `null`, écriture
+  no-op) et ne bloque jamais la recherche. Tests ajoutés dans
+  `src/card/library.test.ts`.
+- `\n` littéraux corrigés dans `README.md` et mentions du repli
+  `localStorage` mises à jour.
+- Vérifications locales : `npm ci` propre depuis zéro réussi, `npm test`
+  43 tests réussis (14 fichiers), `npm run build` réussi (avertissement
+  préexistant sur la taille d'un chunk). Aucun build Tauri/Rust lancé.
+
+## MVP-1 — WYSIWYG aperçu / planches (11 décembre 2026)
+
+Objectif : la planche PDF doit montrer le même rendu que l'aperçu de
+l'éditeur. Avant ce jalon, l'aperçu individuel utilisait FeSens
+(`mtg-card@0.1.1`) pour classique/Saga/planeswalker/Aventure, tandis que
+`exportPrintSheetPdf` rendait toutes les cartes avec le moteur SVG local.
+
+### Architecture choisie
+
+- `mtg-card` 0.1.1 n'expose qu'un composant React (`MtgCard`) : aucun rendu
+  SVG ou chaîne réutilisable. Les planches capturent donc le composant
+  FeSens rendu hors écran (scène cachée 672 × 936), avec les mêmes props
+  (`toFeSensProps`) et le même ajustement typographique que l'aperçu
+  (`src/card/fitFeSens.ts`, extrait de `App.tsx` et partagé), rasterisé à la
+  résolution d'impression via html-to-image — le même chemin que les exports
+  individuels PNG/PDF existants (`src/export/fesensCapture.tsx`).
+- Compromis assumé : chaque carte FeSens est un PNG haute résolution dans le
+  PDF (300 à 1200 DPI selon le réglage), pas du vectoriel. Fidèle à
+  l'impression, mais PDF plus lourd et texte non sélectionnable.
+- `src/card/renderEngine.ts` est la source unique de sélection du moteur
+  (aperçu, badges decklist, résumé, planches) : FeSens si l'adaptateur mappe
+  la carte, moteur local sinon, toujours avec une raison explicite.
+- Familles en FeSens : classique, Saga, planeswalker, Aventure, transform et
+  recto-verso modal (face choisie par ligne dans l'atelier decklist, bouton
+  « Face »). Repli local signalé : split, battle, class, meld, planar,
+  scheme, vanguard, preset de cadre personnalisé, données non convertibles,
+  et **jetons** — mtg-card 0.1.1 n'a pas de cadre jeton et déduit la couleur
+  du coût de mana, absent sur un jeton ; le repli est donc délibéré et
+  annoncé plutôt qu'un cadre incolore trompeur.
+- Interface : badge moteur sur chaque ligne du deck, résumé des replis avant
+  export, moteur indiqué sous l'aperçu de l'éditeur, et compte rendu après
+  export (pages, cartes FeSens/locales). Si une capture FeSens échoue, la
+  carte retombe sur le moteur local et l'échec est rapporté dans la notice
+  et dans le rapport retourné par `exportPrintSheetPdf`, jamais silencieux.
+- Réglages de planche inchangés : papier, orientation, marges, grille,
+  espacement, fond perdu, traits de coupe, DPI, centrage. Chaque carte
+  distincte (id + face + personnalisations) n'est rendue qu'une fois, en
+  séquentiel pour borner la mémoire ; l'ancienne clé de cache, qui ignorait
+  face et personnalisations, est corrigée.
+
+### Vérifié
+
+- `npm test` : 52 tests réussis (15 fichiers), dont 9 nouveaux — sélection
+  de moteur par famille et raisons de repli, résumé FeSens/local, ratio de
+  capture selon le DPI, placements des copies page par page, clé de cache.
+- `npm run build` : réussi (avertissement préexistant sur la taille d'un
+  chunk, le paquet mtg-card étant volumineux).
+- Aucun push, aucun commit distant ; modifications locales uniquement.
+
+### Reste à faire (non vérifié)
+
+- **Validation visuelle du corpus** : `docs/CORPUS_VISUEL.md` liste 30
+  cartes réelles (5 par famille) et le protocole de comparaison
+  aperçu/PDF. Aucune case n'est cochée : la comparaison à l'œil, dans un
+  navigateur, reste à faire.
+- **Impression réelle** d'une planche A4 à 100 % et contrôle des dimensions
+  physiques, des traits de coupe et du fond perdu sur papier.
+- Le comportement de capture dans la WebView Tauri/Windows (polices,
+  images Scryfall, CORS) n'a pas été exercé ; seul le build web est vérifié.
+- Les jetons restent en moteur local tant que mtg-card n'a pas de cadre
+  jeton coloré ; à réévaluer si le paquet évolue.
+
+## MVP-2 — Parcours deck (11 décembre 2026)
+
+### Illustration locale remplaçable
+
+- Dans l'éditeur, un panneau « Illustration personnalisée » permet de choisir
+  une image locale, de la recadrer simplement (cover + zoom 1–3× et
+  décalages horizontal/vertical ±50 % par curseurs, bouton Recentrer) et de
+  revenir à l'illustration d'origine.
+- Stockage : l'image est redécodée, limitée à 1600 px sur le grand côté et
+  réencodée en WebP qualité 0,88 (JPEG en repli), avec réencodage plus petit
+  si la data URL dépasse ~1,4 Mo. Elle est persistée dans
+  `overrides.customArt` du projet (SQLite/IndexedDB, comme le reste) ;
+  le recadrage est non destructif, appliqué au rendu.
+- Chemins vérifiés par le code et les tests : aperçu FeSens et moteur local
+  (transform CSS / SVG équivalents, clip sur le cadre d'illustration),
+  exports individuels SVG/PNG/PDF (capture de l'aperçu stylé, ou SVG local
+  autonome sans fetch pour les data URLs), planches PDF (capture hors écran
+  avec le même transform ; si l'image est introuvable dans le DOM FeSens,
+  échec explicite et repli local signalé, jamais silencieux).
+- Les cartes d'un deck reprennent automatiquement les overrides du projet
+  enregistré pour la même carte source, illustration comprise, avec un
+  badge « Projet personnalisé + illustration locale appliqués » sur la ligne.
+- Limite connue : sur les cadres au format d'illustration très différent
+  (Saga surtout), le recadrage cover reste approximatif ; l'interface le dit.
+
+### Import de deck robuste
+
+- Le parseur texte ne perd plus de ligne en silence : chaque rejet est
+  rapporté avec numéro de ligne, texte d'origine et raison (quantité
+  invalide ou irréaliste, nom absent/illisible, parenthèses non fermées).
+  Le reste du deck s'importe et reste imprimable.
+- Formats durcis : quantités `4`, `4x`, `x4`, `4xNom`, nom seul (= 1),
+  sections françaises et anglaises (Commandant, Réserve, Jetons…), préfixe
+  `SB:`, commentaires `#`/`//` et en fin de ligne, marqueurs foil `*F*`,
+  tags `[Ramp]`, apostrophes typographiques, noms double-face `A // B`,
+  BOM et CRLF. Fichiers décodés en UTF-8/UTF-16 avec repli Windows-1252.
+- CSV : virgule, point-virgule (Excel français) ou tabulation, en-têtes
+  français ou anglais, erreurs ligne par ligne ; un guillemet non fermé
+  rejette sa ligne au lieu d'abandonner le fichier.
+- Résolution Scryfall : résumé « X lignes importées · Y lignes en erreur »,
+  liste détaillée des erreurs, édition introuvable et nom ambigu
+  (plusieurs cartes différentes de même nom) distingués, avertissement si
+  l'édition demandée correspond à une autre carte, et un lot Scryfall en
+  échec marque ses lignes sans perdre les autres lots. L'import URL
+  Moxfield/Archidekt reste best-effort, inchangé.
+
+### Progression d'export et planche de test A4
+
+- Pendant l'export planche, le bouton affiche la capture par carte
+  distincte (`Capture des cartes distinctes n/N — nom`), phase lente,
+  avant la composition (`Composition de la planche n/N` copies).
+- `scripts/generate-test-sheet.mjs` génère sans réseau une planche de test
+  A4 : 9 cartes vectorielles de 63,5 × 88,9 mm exacts, fond perdu 1 mm,
+  traits de coupe, aux réglages par défaut de l'application, plus une
+  page 2 avec protocole de vérification, règle de 100 mm et rectangle
+  témoin. Exemplaire généré pour l'utilisateur dans
+  `planche-test-a4.pdf` (hors dépôt).
+- **Impression papier réelle : à valider par l'utilisateur.** Aucune
+  imprimante n'a été exercée ici ; dimensions physiques, échelle 100 %,
+  coupe et fond perdu restent à confirmer sur papier, comme la validation
+  visuelle du corpus MVP-1 et le comportement en WebView Tauri/Windows.
+
+### Vérifié
+
+- `npm test` et `npm run build` : voir le rapport de jalon (tests ajoutés
+  pour le parseur, le décodage, l'illustration et la clé de cache planche).
+- Aucun push, aucun commit distant ; modifications locales uniquement,
+  par-dessus MVP-0/MVP-1 non commités.
+
+## MVP-3 — Livraison personnelle (11 décembre 2026)
+
+Dernier jalon du MVP resserré, réalisé localement par-dessus
+MVP-0/MVP-1/MVP-2 non commités. Aucun push, aucun commit distant,
+aucun workflow déclenché.
+
+### Export / import JSON
+
+- `src/card/projectTransfer.ts` : format versionné
+  `mtg-card-remodeller/backup` v1, manifeste minimal (format, version,
+  date d'export, application), deux périmètres — projet seul ou
+  bibliothèque + projets. L'illustration personnalisée voyage dans le
+  fichier (data URL des overrides) ; le snapshot source est conservé
+  tel quel, donc l'aller-retour est fidèle et ne dépend ni de Scryfall
+  ni du disque d'origine.
+- Import validé par Zod **avant toute écriture** : JSON illisible,
+  format inconnu, version future, contenu invalide, doublons internes
+  et illustration démesurée (> 2 Mo de data URL) sont rejetés avec des
+  messages explicites en français ; garde-fou fichier à 64 Mo.
+- Conflits d'id au choix dans l'interface (panneau « Sauvegarde JSON »
+  de la barre latérale) : **dupliquer** par défaut (nouvel id
+  `…:import`, `…:import-2`… si répété, rien n'est écrasé) ou
+  **remplacer**. Les cartes de bibliothèque portent l'id Scryfall :
+  déjà présentes, elles sont rafraîchies, jamais dupliquées. La notice
+  de fin d'import compte projets importés/remplacés/dupliqués et
+  cartes rafraîchies ; un échec d'écriture en cours de route signale
+  combien d'éléments étaient déjà enregistrés.
+- 12 tests ajoutés (`src/card/projectTransfer.test.ts`) : aller-retour
+  projet et bibliothèque avec illustration, fichiers invalides,
+  conflits dans les deux modes.
+
+### README d'usage personnel
+
+- `README.md` restructuré : partie **Usage** d'abord (installation
+  Windows depuis l'artefact GitHub Actions, parcours complet chercher
+  → personnaliser → illustration → sauvegarde JSON → deck →
+  impression à 100 %, limites connues, dépannage minimal), partie
+  **Développement** ensuite. Mentions périmées corrigées au passage
+  (planches au même moteur que l'aperçu depuis MVP-1, `npm ci`).
+- `docs/DESKTOP.md` aligné : `npm ci`, suppression de la mention du
+  repli localStorage, renvoi vers la validation Windows.
+
+### Préparation installateur Windows
+
+- `public/icon.svg` récupéré depuis le dépôt amont via l'API GitHub en
+  lecture et écrit à l'identique localement (blob
+  `464ab60075d10cb3cf3282e6729bb9ed76936844`, vérifié par
+  `git hash-object` ; le fichier est donc propre vis-à-vis de l'index).
+  `npm run tauri:icons` génère localement toutes les tailles exigées
+  par `tauri.conf.json`, dont `icon.ico` ; `src-tauri/icons/` est
+  gitignoré et régénéré en CI.
+- Cohérence vérifiée : versions `0.2.0` alignées (package, Tauri,
+  Cargo), CSP couvrant les hôtes réellement appelés (Scryfall,
+  Moxfield, Archidekt, images `data:`/`blob:`), capabilities minimales
+  (`core:default`, `sql:default`), base `sqlite:cards.db` cohérente
+  entre front et Rust, workflows en `npm ci` avec tests avant build
+  Windows et artefact NSIS/MSI conservé 14 jours.
+- Incohérence documentée, non corrigée faute de compilateur Rust
+  local : les `src-tauri/migrations/*.sql` ne sont pas chargés par
+  Rust (migrations inline de `main.rs` faisant foi) et divergent sur
+  l'index `idx_cards_name`, absent côté Rust. Sans impact
+  fonctionnel ; à réconcilier lors d'un passage avec Rust disponible.
+- `docs/VALIDATION_WINDOWS.md` : procédure exacte d'obtention de
+  l'installateur (push sur `main` ou `workflow_dispatch`, artefact
+  `mtg-card-remodeller-windows`) et checklist machine propre pas à
+  pas — installation sans Node/Rust, SmartScreen, premier lancement,
+  recherche, personnalisation, sauvegarde JSON, deck, planche,
+  redémarrage et persistance, import dupliquer/remplacer, fichier
+  invalide, impression 100 %, désinstallation et conservation des
+  données, réinstallation.
+
+### Code-splitting
+
+- Atelier deck en `React.lazy` et moteur FeSens (`mtg-card`) en import
+  dynamique : le chunk initial passe de **7 418 kB à 261 kB**
+  (gzip 79 kB), l'atelier deck devient un chunk de 36 kB chargé à
+  l'ouverture de l'onglet. L'aperçu affiche le moteur local pendant le
+  chargement de FeSens puis bascule ; les exports individuels
+  refusent explicitement de partir sur le mauvais moteur pendant ce
+  chargement, et un échec de chargement FeSens est signalé sous
+  l'aperçu avec repli local.
+- L'avertissement Vite « chunk > 500 kB » **subsiste** pour le chunk
+  FeSens (~7,1 Mo, assets du paquet `mtg-card` embarqués). Il est
+  désormais chargé à la demande au lieu d'être dans le chunk initial,
+  mais l'aperçu de l'éditeur le déclenche dès l'ouverture : le gain
+  réel est un démarrage et un premier rendu plus légers, pas la
+  disparition du poids. Réduire ce chunk supposerait de changer de
+  moteur ou d'externaliser ses assets, hors périmètre MVP.
+
+### Vérifié
+
+- `npm test` : **82 tests réussis (17 fichiers)**, dont les 12
+  nouveaux du transfert JSON. `npm run build` : réussi, tailles de
+  chunks ci-dessus.
+- Génération des icônes Tauri exécutée localement avec succès.
+- Aucun push, aucun commit distant, aucun installateur produit.
+
+### Reste à valider (conditions réelles)
+
+- **Installateur Windows réel** : build par le workflow après accord
+  de push ou `workflow_dispatch`, puis checklist
+  `docs/VALIDATION_WINDOWS.md` sur machine propre. C'est le critère
+  de sortie de MVP-3 ; d'ici là il est préparé, pas validé.
+- **Corpus visuel** MVP-1 (`docs/CORPUS_VISUEL.md`) : comparaison à
+  l'œil aperçu/PDF toujours à faire.
+- **Impression papier** : planche A4 à 100 %, dimensions physiques,
+  coupe et fond perdu à confirmer sur imprimante réelle.
+- Comportement en WebView Tauri/Windows (capture FeSens, polices,
+  téléchargements JSON/PDF) non exercé depuis Linux.

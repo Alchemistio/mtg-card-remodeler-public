@@ -26,7 +26,7 @@ function baseProps(card: Card, face: CardFace | undefined, overrides: CardOverri
   return {
     cardName: overrides.name ?? faceValue(face, card, "name") as string,
     manaCost: manaSymbols(manaCost),
-    cardArt: overrides.imageUrl ?? faceValue(face, card, "imageUrl") as string | undefined,
+    cardArt: overrides.customArt?.dataUrl ?? overrides.imageUrl ?? faceValue(face, card, "imageUrl") as string | undefined,
     typeLine,
     legendary: /\bLegendary\b|\bLégendaire\b/i.test(typeLine),
     cardNumber: card.collectorNumber,

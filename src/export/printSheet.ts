@@ -1,6 +1,9 @@
 import type { Card } from "../card/model";
 import { renderCardSvg } from "../card/renderer";
 import type { CardOverrides } from "../card/customization";
+import { toFeSensProps } from "../card/mtgCardAdapter";
+import { selectRenderEngine, summarizeRenderEngines, type RenderEngineSummary } from "../card/renderEngine";
+import { captureFeSensCardPng } from "./fesensCapture";
 
 export type PaperPreset = "A4" | "A3" | "Letter" | "Legal" | "Custom";
 export interface PrintSheetSettings {
@@ -61,8 +64,70 @@ export function getSheetGeometry(settings: PrintSheetSettings): SheetGeometry {
     : settings.marginTopMm) + bleed;
   return { pageWidthMm, pageHeightMm, columns, rows, cardWidthMm, cardHeightMm, startX, startY, stepX: cardWidthMm + bleed * 2 + gutter, stepY: cardHeightMm + bleed * 2 + gutter, cardsPerPage: columns * rows };
 }
-async function imageForCard(card: Card, dpi: number, bleedMm: number, cardWidthMm: number, cardHeightMm: number, overrides: CardOverrides = {}): Promise<string> {
-  const svg = renderCardSvg(card, 0, overrides);
+export interface PrintSheetEntry {
+  card: Card;
+  quantity?: number;
+  overrides?: CardOverrides;
+  /** Face to print for transform / modal DFC cards (default: front). */
+  faceIndex?: number;
+}
+
+export interface PrintSheetReport extends RenderEngineSummary {
+  /** Cards whose FeSens capture failed and fell back to the local renderer. */
+  captureFallbacks: Array<{ name: string; reason: string }>;
+  pages: number;
+  totalCopies: number;
+}
+
+/** Cache identity of a rendered card: same card, face and overrides only. */
+export function printEntryCacheKey(entry: PrintSheetEntry): string {
+  const overrides = entry.overrides ?? {};
+  // L'illustration personnalisée pèse des centaines de Ko en data URL :
+  // la clé n'en garde qu'une empreinte (longueur + hash simple).
+  const art = overrides.customArt;
+  const artKey = art ? `${art.dataUrl.length}:${[...art.dataUrl].reduce((hash, char) => ((hash * 31) + char.charCodeAt(0)) >>> 0, 7)}:${art.zoom}:${art.offsetX}:${art.offsetY}` : "";
+  return JSON.stringify([entry.card.id, entry.faceIndex ?? 0, { ...overrides, customArt: artKey || undefined }]);
+}
+
+export interface SheetPlacement {
+  index: number; page: number; column: number; row: number; x: number; y: number;
+}
+
+/** Pure placement plan for `count` card copies on the sheet geometry. */
+export function getSheetPlacements(count: number, geometry: SheetGeometry): SheetPlacement[] {
+  return Array.from({ length: Math.max(0, count) }, (_, index) => {
+    const slot = index % geometry.cardsPerPage;
+    const column = slot % geometry.columns;
+    const row = Math.floor(slot / geometry.columns);
+    return {
+      index,
+      page: Math.floor(index / geometry.cardsPerPage),
+      column,
+      row,
+      x: geometry.startX + column * geometry.stepX,
+      y: geometry.startY + row * geometry.stepY
+    };
+  });
+}
+
+async function dataUrlToCanvas(dataUrl: string, width: number, height: number): Promise<HTMLCanvasElement> {
+  const image = new Image();
+  image.src = dataUrl;
+  await new Promise<void>((resolve, reject) => {
+    image.onload = () => resolve();
+    image.onerror = () => reject(new Error("Image de carte illisible."));
+  });
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("Canvas indisponible.");
+  context.drawImage(image, 0, 0, width, height);
+  return canvas;
+}
+
+async function localImageForCard(card: Card, faceIndex: number, dpi: number, bleedMm: number, cardWidthMm: number, cardHeightMm: number, overrides: CardOverrides = {}): Promise<string> {
+  const svg = renderCardSvg(card, faceIndex, overrides);
   const matches = [...svg.matchAll(/<image\b[^>]*href="([^"]+)"/g)];
   let output = svg;
   for (const match of matches) {
@@ -113,6 +178,43 @@ function createBleed(source: HTMLCanvasElement, pixels: number): HTMLCanvasEleme
   context.drawImage(source, source.width - inset - 1, source.height - inset - 1, 1, 1, pixels + source.width, pixels + source.height, pixels, pixels);
   return canvas;
 }
+/**
+ * Render one deck entry at print resolution with the same engine as the
+ * editor preview (MVP-1 WYSIWYG): FeSens capture when the adapter maps the
+ * card, local SVG otherwise. A failed FeSens capture falls back to the
+ * local renderer and is reported, never silently swallowed.
+ */
+async function imageForEntry(
+  entry: PrintSheetEntry,
+  dpi: number,
+  bleedMm: number,
+  cardWidthMm: number,
+  cardHeightMm: number,
+  captureFallbacks: Array<{ name: string; reason: string }>
+): Promise<string> {
+  const faceIndex = entry.faceIndex ?? 0;
+  const overrides = entry.overrides ?? {};
+  const selection = selectRenderEngine(entry.card, overrides, faceIndex);
+  if (selection.engine === "fesens") {
+    const props = toFeSensProps(entry.card, faceIndex, overrides);
+    if (props) {
+      try {
+        const targetWidthPx = Math.round(settingsDpiWidth(cardWidthMm, dpi));
+        const targetHeightPx = Math.round(settingsDpiWidth(cardHeightMm, dpi));
+        const captured = await captureFeSensCardPng(props, targetWidthPx, overrides.fontSize, overrides.customArt);
+        const canvas = await dataUrlToCanvas(captured, targetWidthPx, targetHeightPx);
+        return createBleed(canvas, Math.round(bleedMm / 25.4 * dpi)).toDataURL("image/png");
+      } catch (err) {
+        captureFallbacks.push({
+          name: entry.card.faces?.[faceIndex]?.name ?? entry.card.name,
+          reason: err instanceof Error ? err.message : "capture FeSens impossible"
+        });
+      }
+    }
+  }
+  return localImageForCard(entry.card, faceIndex, dpi, bleedMm, cardWidthMm, cardHeightMm, overrides);
+}
+
 function addMarks(pdf: any, x: number, y: number, width: number, height: number, bleed: number) {
   const gap = Math.max(1, bleed + 1.2);
   const len = 3;
@@ -128,34 +230,57 @@ function addMarks(pdf: any, x: number, y: number, width: number, height: number,
   }
 }
 export async function exportPrintSheetPdf(
-  cards: Array<{ card: Card; quantity?: number; overrides?: CardOverrides }>,
+  cards: PrintSheetEntry[],
   settings: PrintSheetSettings,
-  onProgress?: (done: number, total: number) => void
-): Promise<void> {
+  onProgress?: (done: number, total: number) => void,
+  /** Progression de la capture, par carte distincte (MVP-2) : la phase lente. */
+  onCaptureProgress?: (done: number, total: number, name: string) => void
+): Promise<PrintSheetReport> {
   const geometry = getSheetGeometry(settings);
   const expanded = cards.flatMap(entry => Array.from({ length: Math.max(1, Math.min(999, entry.quantity ?? 1)) }, () => entry));
   if (!expanded.length) throw new Error("Ajoute au moins une carte avant l'export.");
+  const summary = summarizeRenderEngines(cards);
+  const captureFallbacks: Array<{ name: string; reason: string }> = [];
+
+  // Render each distinct card once (same id + face + overrides), sequentially
+  // to bound memory: a 1200 DPI capture is a ~3000 × 4200 canvas.
+  const unique = new Map<string, PrintSheetEntry>();
+  for (const entry of cards) unique.set(printEntryCacheKey(entry), entry);
+  const images = new Map<string, string>();
+  onProgress?.(0, expanded.length);
+  let captured = 0;
+  onCaptureProgress?.(0, unique.size, "");
+  for (const [key, entry] of unique) {
+    const name = entry.card.faces?.[entry.faceIndex ?? 0]?.name ?? entry.card.name;
+    onCaptureProgress?.(captured, unique.size, name);
+    images.set(key, await imageForEntry(entry, settings.dpi, Math.max(0, Math.min(5, settings.bleedMm)), geometry.cardWidthMm, geometry.cardHeightMm, captureFallbacks));
+    captured += 1;
+    onCaptureProgress?.(captured, unique.size, name);
+    // Laisser l'interface peindre la progression entre deux captures.
+    await new Promise(resolve => setTimeout(resolve, 0));
+  }
+
   const { jsPDF } = await import("jspdf");
   const pdf = new jsPDF({ orientation: settings.orientation, unit: "mm", format: [geometry.pageWidthMm, geometry.pageHeightMm], compress: true });
   const bleed = Math.max(0, Math.min(5, settings.bleedMm));
-  const cache = new Map<string, string>();
-  for (let i = 0; i < expanded.length; i++) {
-    const entry = expanded[i];
-    const key = entry.card.id;
-    let image = cache.get(key);
-    if (!image) {
-      image = await imageForCard(entry.card, settings.dpi, bleed, geometry.cardWidthMm, geometry.cardHeightMm, entry.overrides);
-      cache.set(key, image);
+  const placements = getSheetPlacements(expanded.length, geometry);
+  let currentPage = 0;
+  for (const placement of placements) {
+    const entry = expanded[placement.index];
+    const image = images.get(printEntryCacheKey(entry))!;
+    while (currentPage < placement.page) {
+      pdf.addPage([geometry.pageWidthMm, geometry.pageHeightMm], settings.orientation);
+      currentPage += 1;
     }
-    if (i > 0 && i % geometry.cardsPerPage === 0) pdf.addPage([geometry.pageWidthMm, geometry.pageHeightMm], settings.orientation);
-    const slot = i % geometry.cardsPerPage;
-    const col = slot % geometry.columns;
-    const row = Math.floor(slot / geometry.columns);
-    const x = geometry.startX + col * geometry.stepX;
-    const y = geometry.startY + row * geometry.stepY;
-    pdf.addImage(image, "PNG", x - bleed, y - bleed, geometry.cardWidthMm + bleed * 2, geometry.cardHeightMm + bleed * 2, undefined, "FAST");
-    if (settings.cropMarks) addMarks(pdf, x, y, geometry.cardWidthMm, geometry.cardHeightMm, bleed);
-    onProgress?.(i + 1, expanded.length);
+    pdf.addImage(image, "PNG", placement.x - bleed, placement.y - bleed, geometry.cardWidthMm + bleed * 2, geometry.cardHeightMm + bleed * 2, undefined, "FAST");
+    if (settings.cropMarks) addMarks(pdf, placement.x, placement.y, geometry.cardWidthMm, geometry.cardHeightMm, bleed);
+    onProgress?.(placement.index + 1, expanded.length);
   }
   pdf.save("mtg-card-remodeller-planche-impression.pdf");
+  return {
+    ...summary,
+    captureFallbacks,
+    pages: placements.length ? placements[placements.length - 1].page + 1 : 0,
+    totalCopies: expanded.length
+  };
 }
